@@ -4,7 +4,7 @@ bifu-confsource 是统一配置平台的 Go 客户端 SDK。服务接入后，�
 
 本文适用于自己读取 yaml 配置并解析成结构体的 Go 服务，Kratos 和非 Kratos 都可以。bifufx-api 仓库里的服务由 bifufx-api 统一接入，不需要看本文。
 
-SDK 版本：`main` 分支合入 `fix/watch-cursor-keepalive-metrics`（`64b0280`）之后的版本。相对 `0f285b7` 多了快照完整性校验、Watch 游标与 resync 修复、gRPC 心跳与进度通知、11 个指标（见第 6.4、8、10 节）。`go get` 用合入后的 main 提交号，伪版本以 `go mod tidy` 写出的为准；已经按 `0f285b7` 接入的服务升级只需改 go.mod 和 go.sum，代码不用动。
+SDK 版本：`main` 分支 `1a7322c`（PR #1 合入 `fix/watch-cursor-keepalive-metrics`），go.mod 里写作 `v0.0.0-20261203142839-1a7322c87707`。相对 `0f285b7` 多了快照完整性校验、Watch 游标与 resync 修复、gRPC 心跳与进度通知、11 个指标（见第 6.4、8、10 节）；已经按 `0f285b7` 接入的服务升级只需改 go.mod 和 go.sum，代码不用动。
 
 ---
 
@@ -115,7 +115,7 @@ SDK 版本：`main` 分支合入 `fix/watch-cursor-keepalive-metrics`（`64b0280
 ### 5.1 引依赖
 
 ```bash
-go get github.com/decodeex/bifu-confsource@<main 合入 64b0280 后的提交号>
+go get github.com/decodeex/bifu-confsource@1a7322c
 go mod tidy
 ```
 
