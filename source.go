@@ -31,7 +31,12 @@ type Source struct {
 
 	// committed 已通过校验并写入快照的最新 revision；快照与 meta 不配对时为 0
 	committed atomic.Int64
-	degraded  atomic.Bool
+	// committedHash 内存里正在生效那版配置的内容哈希，resync 时用来核对 etcd 内容是否与内存一致
+	committedHash atomic.Value
+	// cursor 监听游标：最近一次从 etcd 看到的集群 revision，下次 Watch 从 cursor+1 开始。
+	// 严格按 clientv3 的 nextRev 规则推进（事件取最后一个事件的 ModRevision，进度通知取响应头），与 committed 分开
+	cursor   atomic.Int64
+	degraded atomic.Bool
 
 	ctx       context.Context
 	cancel    context.CancelFunc
@@ -56,6 +61,10 @@ func New(opts ...Option) (*Source, error) {
 		TLS:         o.tls,
 		Username:    o.username,
 		Password:    o.password,
+		// 连接层心跳：静默断连（连接还在、字节不通）只能靠它发现，判死后 clientv3 自己重连并续订 Watch
+		DialKeepAliveTime:    o.keepAliveTime,
+		DialKeepAliveTimeout: o.keepAliveTimeout,
+		PermitWithoutStream:  o.keepAliveTime > 0,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("confsource: etcd client: %w", err)
@@ -81,12 +90,16 @@ func New(opts ...Option) (*Source, error) {
 
 // Load 首次加载：优先 etcd，etcd 不可达时用本地快照降级启动，两者都不可用返回 ErrNoConfig。
 // etcd 可达但 key 不存在说明配置从未发布，不用快照顶替。
+// 快照必须通过完整性校验（yaml 可读、.meta 可解析、hash 配对）才算存在，没通过的内容不会进 Validator / OnCommit。
 func (s *Source) Load() ([]*config.KeyValue, error) {
-	raw, rev, publishID, err := s.fetch(s.ctx)
+	start := time.Now()
+	defer func() { s.metrics.loadDuration.Observe(time.Since(start).Seconds()) }()
+	raw, rev, header, publishID, err := s.fetch(s.ctx)
 	if err == nil {
 		if err := s.commit(rev, raw, publishID); err != nil {
 			return nil, err
 		}
+		s.cursor.Store(header)
 		s.setDegraded(false)
 		return s.keyValues(raw), nil
 	}
@@ -97,18 +110,23 @@ func (s *Source) Load() ([]*config.KeyValue, error) {
 	s.log.Warnf("etcd unavailable, starting from snapshot: %v", err)
 	snapRaw, snapRev, snapErr := s.snap.read()
 	if snapErr != nil {
+		s.metrics.countSnapshotFailure("read")
 		return nil, fmt.Errorf("%w (etcd: %v; snapshot: %v)", ErrNoConfig, err, snapErr)
 	}
 	if s.opts.validator != nil {
 		if verr := s.opts.validator(snapRev, snapRaw); verr != nil {
+			s.metrics.countCommitFailure("validator")
 			return nil, fmt.Errorf("confsource: snapshot rejected: %w", verr)
 		}
 	}
 	if cerr := s.runOnCommit(snapRev, snapRaw); cerr != nil {
+		s.metrics.countCommitFailure("oncommit")
 		return nil, fmt.Errorf("confsource: snapshot apply failed: %w", cerr)
 	}
 	s.committed.Store(snapRev)
+	s.committedHash.Store(contentHash(snapRaw))
 	s.metrics.loadedRevision.Set(float64(snapRev))
+	s.metrics.setContentHash(contentHash(snapRaw))
 	s.setDegraded(true)
 	return s.keyValues(snapRaw), nil
 }
@@ -135,20 +153,21 @@ func (s *Source) Close() error {
 	return s.client.Close()
 }
 
-// fetch 在同一事务里读配置与 meta，保证两者来自同一 revision
-func (s *Source) fetch(ctx context.Context) (raw []byte, rev int64, publishID string, err error) {
+// fetch 在同一事务里读配置与 meta，保证两者来自同一 revision；header 是响应头里的集群 revision，给监听游标用
+func (s *Source) fetch(ctx context.Context) (raw []byte, rev, header int64, publishID string, err error) {
 	ctx, cancel := context.WithTimeout(ctx, s.opts.timeout)
 	defer cancel()
 	resp, err := s.client.Txn(ctx).Then(clientv3.OpGet(s.configKey), clientv3.OpGet(s.metaKey)).Commit()
 	if err != nil {
-		return nil, 0, "", err
+		return nil, 0, 0, "", err
 	}
 	cfg := resp.Responses[0].GetResponseRange()
 	if len(cfg.Kvs) == 0 {
-		return nil, 0, "", fmt.Errorf("%w: key %s not found", ErrNoConfig, s.configKey)
+		return nil, 0, 0, "", fmt.Errorf("%w: key %s not found", ErrNoConfig, s.configKey)
 	}
+	s.metrics.markSync()
 	kv := cfg.Kvs[0]
-	return kv.Value, kv.ModRevision, publishIDFrom(resp.Responses[1].GetResponseRange()), nil
+	return kv.Value, kv.ModRevision, resp.Header.Revision, publishIDFrom(resp.Responses[1].GetResponseRange()), nil
 }
 
 // publishIDAt 取某个 revision 时 meta 里的 publish_id；拿不到返回空，不影响加载
@@ -157,6 +176,7 @@ func (s *Source) publishIDAt(rev int64) string {
 	defer cancel()
 	resp, err := s.client.Get(ctx, s.metaKey, clientv3.WithRev(rev))
 	if err != nil {
+		s.metrics.countMetaLookupFailure(err)
 		return ""
 	}
 	return publishIDFrom((*pb.RangeResponse)(resp))
@@ -181,18 +201,30 @@ func publishIDFrom(r *pb.RangeResponse) string {
 func (s *Source) commit(rev int64, raw []byte, publishID string) error {
 	if s.opts.validator != nil {
 		if err := s.opts.validator(rev, raw); err != nil {
+			s.metrics.countCommitFailure("validator")
 			return fmt.Errorf("confsource: revision %d rejected: %w", rev, err)
 		}
 	}
 	if err := s.runOnCommit(rev, raw); err != nil {
+		s.metrics.countCommitFailure("oncommit")
 		return fmt.Errorf("confsource: revision %d apply failed: %w", rev, err)
 	}
 	if err := s.snap.write(raw, snapshotMeta{ModRevision: rev, PublishID: publishID, SavedAt: time.Now()}); err != nil {
+		s.metrics.countSnapshotFailure("write")
 		s.log.Errorf("write snapshot failed: %v", err)
 	}
+	hash := contentHash(raw)
 	s.committed.Store(rev)
+	s.committedHash.Store(hash)
 	s.metrics.loadedRevision.Set(float64(rev))
+	s.metrics.setContentHash(hash)
 	return nil
+}
+
+// sameAsCommitted 内容哈希是否与内存里正在生效的版本一致
+func (s *Source) sameAsCommitted(raw []byte) bool {
+	h, _ := s.committedHash.Load().(string)
+	return h != "" && h == contentHash(raw)
 }
 
 // runOnCommit 调用提交回调，panic 一律按返回错误处理，事件循环不能因为加载器的 bug 停掉
