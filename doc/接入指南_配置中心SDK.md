@@ -1,10 +1,10 @@
 # bifu-confsource 接入指南
 
-bifu-confsource 是统一配置平台的 Go 客户端 SDK。服务接入后，配置改为从配置平台读取：平台上发布一版，运行中的进程不用重启，内存里的配置就会换成新版；运行中 etcd 断开不影响服务，继续用内存里的配置。启动时 etcd 必须可用，当前版本的本机快照还起不到启动兜底作用（见[第 10 节](#10-当前版本的已知限制)）。
+bifu-confsource 是统一配置平台的 Go 客户端 SDK。服务接入后，配置改为从配置平台读取：平台上发布一版，运行中的进程不用重启，内存里的配置就会换成新版；运行中 etcd 断开不影响服务，继续用内存里的配置。启动时 etcd 必须可用，用账号密码认证时本机快照起不到启动兜底作用（见[第 10 节](#10-当前版本的已知限制)）。
 
 本文适用于自己读取 yaml 配置并解析成结构体的 Go 服务，Kratos 和非 Kratos 都可以。bifufx-api 仓库里的服务由 bifufx-api 统一接入，不需要看本文。
 
-SDK 版本：`main` 分支 `0f285b7`，go.mod 里写作 `v0.0.0-20261029061230-0f285b75bbff`。
+SDK 版本：`main` 分支合入 `fix/watch-cursor-keepalive-metrics`（`64b0280`）之后的版本。相对 `0f285b7` 多了快照完整性校验、Watch 游标与 resync 修复、gRPC 心跳与进度通知、11 个指标（见第 6.4、8、10 节）。`go get` 用合入后的 main 提交号，伪版本以 `go mod tidy` 写出的为准；已经按 `0f285b7` 接入的服务升级只需改 go.mod 和 go.sum，代码不用动。
 
 ---
 
@@ -115,7 +115,7 @@ SDK 版本：`main` 分支 `0f285b7`，go.mod 里写作 `v0.0.0-20261029061230-0
 ### 5.1 引依赖
 
 ```bash
-go get github.com/decodeex/bifu-confsource@0f285b7
+go get github.com/decodeex/bifu-confsource@<main 合入 64b0280 后的提交号>
 go mod tidy
 ```
 
@@ -417,21 +417,40 @@ func replaceMerge(dst, src any) error {
 - 建议挂 hostPath `/var/lib/confsource`（`DirectoryOrCreate`），读写，容器用户要有写权限。
 - 文件是 `{服务名}.yaml`、`{服务名}.yaml.meta` 和 `{服务名}.lock`。同一节点上同一服务的多个副本共享这几个文件，靠文件锁互斥，这是设计内的用法。
 - 快照里只有 `${VAR}` 引用，没有密钥真值。
-- 当前版本启动阶段用不上快照（见[第 10 节](#10-当前版本的已知限制)第 1 条），要等 SDK 修复后才真正起兜底作用，建议现在就挂上。不挂卷也能运行，目录写不进去时只会打错误日志，不影响服务运行。
+- 快照要通过完整性校验才算存在：`{服务名}.yaml` 可读、`.meta` 可解析、`.meta` 里的 `content_hash` 与 yaml 现算哈希相等，三者少一样都按「无快照」处理，内容不会交给服务。所以手改快照文件等于删掉它。
+- 用账号密码连 etcd 时，启动那一刻 etcd 连不上仍会直接失败、用不上快照（见[第 10 节](#10-当前版本的已知限制)第 1 条）；快照只在「连上了 etcd 但读取失败」时起作用。建议仍然挂上。不挂卷也能运行，目录写不进去时只会打错误日志并计入 `confsource_snapshot_failures_total{op="write"}`，不影响服务运行。
 
 ### 6.4 指标
 
 - SDK 默认把指标注册到 `prometheus.DefaultRegisterer`，服务用 `promhttp.Handler()` 暴露 `/metrics` 就能带出来。服务用的是自定义 Registry 的话，加 `confsource.WithRegisterer(reg)`。
 - Prometheus 要能抓到这个服务的 `/metrics`。
 
-| 指标 | 含义 |
-|---|---|
-| `confsource_loaded_revision{service}` | 当前内存里那版配置的 etcd revision，正常情况下等于平台「当前配置」显示的 etcd revision |
-| `confsource_degraded{service}` | 1 表示正用本机快照运行，还没和 etcd 核对上 |
+全部指标都带 `service` 标签。同一进程里只能有一个同名服务的 Source，否则指标互相覆盖。
 
-建议告警：`confsource_degraded == 1` 持续 5 分钟；同一服务各副本的 `confsource_loaded_revision` 长时间不一致。
+| 指标 | 类型 | 含义 |
+|---|---|---|
+| `confsource_loaded_revision` | gauge | 当前内存里那版配置的 etcd ModRevision，正常情况下等于平台「当前配置」显示的 etcd revision |
+| `confsource_degraded` | gauge | 1 表示正用本机快照运行、还没和 etcd 核对上；核对一致才清 0 |
+| `confsource_content_hash_info{hash}` | gauge（恒 1） | 当前内存里那版配置的 sha256，每进程一条序列；平台「下发状态」页拿它和 etcd 的内容哈希比 |
+| `confsource_last_sync_timestamp_seconds` | gauge | 最近一次收到 etcd 有效响应的时间（首次加载、Watch 事件、进度通知、resync）；收到第一个响应前没有这条序列。**空闲集群下不会推进**，见第 10 节第 3 条 |
+| `confsource_resync_total{reason}` | counter | 完成的全量重拉次数，reason = `startup` / `reconnect` / `compacted` / `regression` |
+| `confsource_revision_regressed_total` | counter | resync 时发现集群 revision 低于本地游标的次数（etcd 用快照恢复但没带 `--bump-revision`） |
+| `confsource_commit_failures_total{stage}` | counter | 提交前被拒的版本数，stage = `validator`（缺变量、解析失败）/ `oncommit`（业务加载函数返回错误） |
+| `confsource_events_skipped_total` | counter | 因 ModRevision 不高于已提交版本而跳过的 Watch 事件 |
+| `confsource_meta_lookup_failures_total{reason}` | counter | 按事件 revision 查 `publish_id` 失败的次数，reason = `compacted` / `timeout` / `other`；只影响快照 `.meta` 里的 publish_id，不影响配置生效 |
+| `confsource_snapshot_failures_total{op}` | counter | 本机快照读 / 写失败次数，op = `read` / `write` |
+| `confsource_load_duration_seconds` | histogram | 首次加载耗时，不论成功失败 |
 
-当前版本没有「版本被拒」的指标，坏版本被拒只体现在日志里，所以还要配日志告警：级别为 ERROR、带 `module=confsource` 的日志（关键字 `rejected`、`apply failed`、`config key deleted`）。每次发布后，也可以对比各副本的 `confsource_loaded_revision` 和平台「当前配置」的 etcd revision，不一致说明有副本没拿到这一版。
+建议告警（平台仓库 `deploy/prometheus/confsource-rules.yaml` 里有现成规则，SRE 直接加载）：
+
+- `increase(confsource_commit_failures_total[10m]) > 0`：有版本被拒，P1，要马上去平台修正或回滚。
+- `confsource_degraded == 1` 持续 5 分钟：降级运行，P1。
+- `increase(confsource_revision_regressed_total[10m]) > 0`：etcd 被不带 bump 参数恢复过，P0，要在平台做「全部对齐」。
+- `increase(confsource_resync_total[5m]) > 10`：resync 风暴，etcd 反复不可用或被反复压缩，warning。
+- `increase(confsource_snapshot_failures_total{op="write"}[30m]) > 0`：快照写不进去，warning。
+- 同一服务各副本的 `confsource_loaded_revision` 或 `confsource_content_hash_info` 长时间不一致：有副本没拿到最新版。
+
+两条已知局限：`increase()` 看不到实例第一次被抓取之前发生的计数变化（服务刚起来几秒内被拒的版本不会触发）；`last_sync` 在集群空闲时不推进，不能单独拿来判断断连（第 10 节第 3 条）。
 
 ### 6.5 日志
 
@@ -461,17 +480,20 @@ SDK 默认用 Kratos 的全局 logger 打到标准输出，日志带 `module=con
 | 情况 | 结果 |
 |---|---|
 | 启动时 etcd 正常 | 从 etcd 加载，写本机快照，`degraded=0` |
-| 启动时 etcd 连不上 | 约 3 秒后启动失败，本机有快照也用不上，见第 10 节第 1 条 |
-| 启动时连上了 etcd 但读取失败（比如账号缺读权限），本机有快照 | 用快照启动，`degraded=1`；后台按 1 秒到 30 秒退避重试，读到后对齐到 etcd 最新版 |
+| 启动时 etcd 连不上 | 约 3 秒后启动失败，本机有快照也用不上，见第 10 节第 1 条；首次拉取超时也不重试，见第 10 节第 2 条 |
+| 启动时连上了 etcd 但读取失败（比如账号缺读权限），本机有快照且通过完整性校验 | 用快照启动，`degraded=1`；后台按 1 秒到 30 秒退避重试，读到后与内存内容核对：etcd 上是更新的版本就换进去，相同内容才清 `degraded`，不一致既不采用也不清 |
 | 启动时连上了 etcd 但读取失败，本机没快照 | 启动失败 |
 | 平台上没发布过这个服务 | 启动失败（`key ... not found`），这种情况也不会用快照顶替 |
 | 启动时最新一版缺变量或解析不了 | 启动失败，报错里写明原因 |
 | 运行中发布了合法的新版 | 通常一秒内换进内存，写快照，revision 前进 |
 | 运行中发布了坏版本 | 这一版被拒，打错误日志，内存、快照、revision 都停在上一版，后面的合法版本照常生效 |
-| 运行中 etcd 断开 | 内存配置不变，服务照常运行，后台自动重连 |
+| 运行中 etcd 断开 | 内存配置不变，服务照常运行。连接被对端关闭时 etcd 客户端立刻重连；静默断开（没有任何字节往来）靠 gRPC 心跳在约 40 秒内判定（空闲 30 秒发 ping，10 秒没回应算死），之后自动重连并从上次游标续订监听，断开期间的发布在重连后补收。整个过程 SDK 自己不打日志，可以看 `confsource_last_sync_timestamp_seconds` 是否恢复推进 |
+| 所连的 etcd 成员失去 leader | 监听被取消，退避后 resync 并换成员重建，`confsource_resync_total{reason="reconnect"}` +1 |
+| 监听游标被 etcd 压缩掉 | 全量重拉一次，`confsource_resync_total{reason="compacted"}` +1 |
+| etcd 用快照恢复但没带 `--bump-revision`（集群 revision 倒退） | 保持内存版本不动，打 ERROR 日志，`confsource_revision_regressed_total` +1；要由平台做「全部对齐」，运行中副本不保证自动追平 |
 | etcd 里的 key 被删 | 忽略，打错误日志，保持当前配置 |
 
-**坏版本被拒，只是保护正在跑的 Pod，不等于回滚了**。etcd 里存的仍是那版坏配置，新起的 Pod（扩容、重启、发版）会因为它启动失败。看到 `rejected` 日志就要马上在平台上修正或回滚。当前版本只有日志能反映版本被拒，日志告警的配法见 [6.4](#64-指标)。
+**坏版本被拒，只是保护正在跑的 Pod，不等于回滚了**。etcd 里存的仍是那版坏配置，新起的 Pod（扩容、重启、发版）会因为它启动失败。看到 `rejected` 日志或 `confsource_commit_failures_total` 增长，就要马上在平台上修正或回滚，告警配法见 [6.4](#64-指标)。
 
 所以**新增 `${VAR}` 的顺序是固定的**：先让 SRE 把变量注入 Pod 并滚动重启，再在平台上发布引用它的配置。顺序反过来，正在跑的 Pod 会全部拒掉新版，新起的 Pod 则起不来。
 
@@ -486,22 +508,25 @@ SDK 默认用 Kratos 的全局 logger 打到标准输出，日志带 `module=con
 | `confsource: etcd client: context deadline exceeded` | 创建连接时连不上 etcd：地址不对、网络不通或 etcd 不可用 | 检查地址和网络策略；etcd 恢复后，K8s 重启 Pod 时就能起来 |
 | `confsource: etcd client: etcdserver: authentication failed, invalid user ID or password` | 账号或密码不对 | 核对账号密码 |
 | `confsource: no config available from etcd or snapshot: key /config/xxx.yaml not found` | 这个环境的平台上没发布过，或者服务名写错、连错了环境的 etcd | 去平台发布第一版，核对 `CONFIG_SERVICE` 和地址 |
-| `confsource: no config available from etcd or snapshot (etcd: …; snapshot: confsource: snapshot missing)` | etcd 读不到，本机也没有快照。括号里 `etcd:` 后面是真正的原因，可能是不通，也可能是 `permission denied` | 按括号里的原因处理；`permission denied` 就是只读账号缺 `/config/` 或 `/meta/` 的读权限 |
+| `confsource: no config available from etcd or snapshot (etcd: …; snapshot: confsource: snapshot missing: …)` | etcd 读不到，本机也没有可用快照。括号里 `etcd:` 后面是真正的原因，可能是不通、`context deadline exceeded`（首次拉取 3 秒超时）或 `permission denied`；`snapshot missing:` 后面是快照不可用的原因：`yaml 缺失` / `meta 缺失` / `meta 损坏` / `hash 不配对` / `加锁失败` | 按括号里的原因处理；`permission denied` 就是只读账号缺 `/config/` 或 `/meta/` 的读权限；`hash 不配对` 多半是快照文件被手改过，删掉它让 SDK 重写 |
 | `confsource: revision N rejected: envexpand: missing variables: A, B` | 配置引用的变量没注入 Pod | 补环境变量；运行中出现的话，同时去平台修正或回滚 |
 | `confsource: revision N rejected: json: cannot unmarshal …` 或 `proto: …` | 值的类型和结构体对不上 | 改配置里的值，或者改结构体 |
 | `confsource: snapshot rejected: …` | etcd 不可用，本机快照里那版也通不过校验，比如变量后来被删了 | 恢复 etcd 连接，或补齐变量 |
 | 日志 `etcd unavailable, starting from snapshot` | 用快照降级启动了 | 查 etcd 连通性和账号权限。读权限不够时，有快照也会走这条 |
 | 日志 `resync failed, retry in …` 持续出现 | 降级运行中，重连 etcd 后重新拉取一直失败，会按退避一直重试，`confsource_degraded` 保持 1 | 按日志里的原因查连通性和账号权限。读权限不够、本机又有快照时，服务会一直停在这个状态 |
 | 日志 `write snapshot failed` | 快照目录写不进去 | 查挂载和目录权限，不影响运行 |
-| 日志 `watch interrupted, reconnect in …` / `watch revision compacted, reloading full config` | 监听断开后自动重连 / 重新全量拉取 | 偶发属于正常；持续出现就查 etcd |
+| 日志 `watch interrupted, resync in …` / `watch revision compacted, reloading full config in …` | 监听断开（含所连成员失去 leader）后退避 resync / 游标被压缩后重新全量拉取 | 偶发属于正常；持续出现就查 etcd |
+| 日志 `revision regressed: cluster revision N is below watch cursor M …` | etcd 被不带 `--bump-revision` 的快照恢复过，集群 revision 倒退 | 不要重启 Pod 试图「修好」。按运维手册在平台做「全部对齐」，对齐后视情况滚动重启 |
+| 日志 `etcd content at revision N differs from committed revision M, keeping memory` | resync 时 etcd 上的内容与内存不一致且 revision 不比内存新 | 通常与上一条同时出现，同样走「全部对齐」 |
+| 日志 `config key deleted in etcd, ignoring` | 有人直接删了 etcd 里的配置 key | 平台对账会在 1 分钟内用库里的版本重写并告警，服务不用动 |
 
 ---
 
 ## 10 当前版本的已知限制
 
-1. **启动阶段的快照兜底不生效**。用账号密码连 etcd 时，etcd 客户端在创建连接时会同步认证，启动那一刻 etcd 连不上就直接失败（`confsource: etcd client: context deadline exceeded`），走不到读快照那一步，已在内嵌 etcd 上实测确认。也就是说 etcd 不可用期间，新起的 Pod（扩容、重启、发版）都起不来。已经在运行的服务不受影响，etcd 断开后照常用内存配置。
-2. **没有连接心跳**。监听连接在空闲时静默断开（连接看起来还在，但数据已经不通），SDK 发现不了，之后的发布可能一直收不到，直到 Pod 重启。也没有「最近一次同步时间」指标，只能在下一次发布后发现 `confsource_loaded_revision` 没跟上平台。遇到时重启 Pod。
-3. **快照校验不严格**。快照的 `.meta` 缺失或和内容对不上时，仍会用快照内容启动，revision 记为 0，连上 etcd 后会重新拉取全量。
-4. **指标只有两个**，看不到内容哈希和最近一次同步的时间。
+1. **用账号密码认证时，启动阶段的快照兜底不生效**。etcd 客户端在创建连接时会同步认证，启动那一刻 etcd 连不上就直接失败（`confsource: etcd client: context deadline exceeded`），走不到读快照那一步，已在内嵌 etcd 上实测确认。也就是说 etcd 不可用期间，新起的 Pod（扩容、重启、发版）都起不来。已经在运行的服务不受影响，etcd 断开后照常用内存配置。
+2. **首次拉取只试一次，3 秒超时就放弃**。连上了 etcd 但第一次读取超过 3 秒（配置很大、etcd 或网络抖动、节点 CPU 被挤）会直接转快照，没有快照就启动失败，不会在启动阶段重试。本地压测里一进程 20 个 Source 同时拉 1 MB 配置就触发了这条。配置超过几百 KB 的服务要特别注意；K8s 会重启 Pod，但抖动期间可能连续失败。
+3. **静默断连没有客户端层面的信号**。心跳会在约 40 秒内判定连接已死并自动重连，但断开期间 SDK 不打日志、`confsource_degraded` 保持 0、`confsource_resync_total` 不增长，只有 `confsource_last_sync_timestamp_seconds` 停止推进；而这个指标在集群空闲（自本监听建立起没有任何写入）时也不推进，所以单靠它不能区分「断连」和「没人发布」。目前只能靠下一次发布后对比 `confsource_loaded_revision` 发现。平台侧的心跳键与正式告警方案在规划中。
+4. **一个进程只能有一个同名服务的 Source**。指标按 `service` 标签注册到同一个 Registry，第二个同名 Source 会和第一个互相覆盖 `confsource_loaded_revision` / `confsource_content_hash_info`。
 
-第 2–4 条在 SDK 后续版本里已经修复，main 更新后再统一升级，升级只需改 go.mod 和 go.sum。
+0f285b7 版本的「没有连接心跳」「快照校验不严格」「指标只有两个」三条限制已在本版本修复。
