@@ -134,6 +134,7 @@ func WithBackoff(minWait, maxWait time.Duration) Option {
 
 // WithKeepAlive gRPC 连接层心跳：连接空闲 keepAliveTime 后发 ping，keepAliveTimeout 内没有回应即判定连接已死，
 // 由 clientv3 内部重连并续订 Watch。默认 30 s / 10 s；keepAliveTime 传 0 关闭心跳。
+// 只有承载 Watch 流的那条连接会 ping，多节点集群下其余空闲连接不 ping（etcd 服务端不允许无流 ping）。
 // gRPC 客户端会把小于 10 s 的 keepAliveTime 抬到 10 s；etcd 服务端默认拒绝比 5 s 更密的 ping
 func WithKeepAlive(keepAliveTime, keepAliveTimeout time.Duration) Option {
 	return func(o *options) {

@@ -19,6 +19,7 @@ import (
 	"github.com/stretchr/testify/require"
 	clientv3 "go.etcd.io/etcd/client/v3"
 	"go.etcd.io/etcd/server/v3/embed"
+	"google.golang.org/grpc/grpclog"
 
 	"github.com/decodeex/bifu-confsource"
 )
@@ -330,6 +331,15 @@ func freePort(t testingT) int {
 }
 
 // logBuffer 并发安全的日志缓冲，用来断言某个 revision 被拒绝过
+// grpcLogs 收集 gRPC 内部日志（如 too_many_pings 这类传输层错误）。grpclog 的 logger 是全局且不能在有连接运行时替换，
+// 所以在 TestMain 里装一次，用例按需读取
+var grpcLogs logBuffer
+
+func TestMain(m *testing.M) {
+	grpclog.SetLoggerV2(grpclog.NewLoggerV2(&grpcLogs, &grpcLogs, &grpcLogs))
+	os.Exit(m.Run())
+}
+
 type logBuffer struct {
 	mu  sync.Mutex
 	buf bytes.Buffer

@@ -61,10 +61,12 @@ func New(opts ...Option) (*Source, error) {
 		TLS:         o.tls,
 		Username:    o.username,
 		Password:    o.password,
-		// 连接层心跳：静默断连（连接还在、字节不通）只能靠它发现，判死后 clientv3 自己重连并续订 Watch
+		// 连接层心跳：静默断连（连接还在、字节不通）只能靠它发现，判死后 clientv3 自己重连并续订 Watch。
+		// 只在有活动流的连接上 ping：etcd 服务端拒绝无流 ping，多节点时 round_robin 维持的空闲连接
+		// 会被 too_many_pings 踢掉，且每踢一次 gRPC 就把整个连接池的心跳间隔翻倍
 		DialKeepAliveTime:    o.keepAliveTime,
 		DialKeepAliveTimeout: o.keepAliveTimeout,
-		PermitWithoutStream:  o.keepAliveTime > 0,
+		PermitWithoutStream:  false,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("confsource: etcd client: %w", err)
