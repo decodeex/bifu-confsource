@@ -4,12 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"github.com/go-kratos/kratos/v2/config"
 	"runtime"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/go-kratos/kratos/v2/config"
 	"github.com/stretchr/testify/require"
 
 	"github.com/decodeex/bifu-confsource"
@@ -580,6 +580,35 @@ func TestSource_SilentDisconnectRecoversByKeepalive(t *testing.T) {
 	env.assertCommitted(src, revB, yamlB)
 	require.Zero(t, env.logCount("watch interrupted"), "recovery is clientv3's job, the channel must not close:\n%s", env.logs.String())
 	require.Zero(t, env.logCount("resync"))
+}
+
+// 多成员集群下 round_robin 会给每个成员各保持一条连接，Watch 流只在其中一条上；
+// 其余空闲连接不能发心跳，否则 etcd 服务端会用 too_many_pings 踢连接，gRPC 随之把心跳间隔翻倍。
+// 心跳取 gRPC 允许的最小 10 s，有问题时约 40 s 就会被踢
+func TestSource_IdleConnectionsAreNotKickedByKeepalive(t *testing.T) {
+	env := newClusterEnv(t, 2)
+	env.publish(yamlA, "pub-a")
+	endpoints := fmt.Sprintf("127.0.0.1:%d,127.0.0.1:%d", env.members[0].clientPort, env.members[1].clientPort)
+
+	src, err := confsource.New(env.options(
+		confsource.WithEndpoints(endpoints),
+		confsource.WithKeepAlive(10*time.Second, 2*time.Second),
+	)...)
+	require.NoError(t, err)
+	defer src.Close()
+	_, err = src.Load()
+	require.NoError(t, err)
+	w, err := src.Watch()
+	require.NoError(t, err)
+
+	before := strings.Count(grpcLogs.String(), "too_many_pings")
+	time.Sleep(55 * time.Second)
+	require.Equal(t, before, strings.Count(grpcLogs.String(), "too_many_pings"), "idle connections must not be kicked by the etcd server")
+
+	revB := env.publish(yamlB, "pub-b")
+	got := nextWithin(t, w, 10*time.Second)
+	require.Equal(t, yamlB, string(got[0].Value))
+	env.assertCommitted(src, revB, yamlB)
 }
 
 // 成员失去 leader：WithRequireLeader 让服务端取消流，循环退避 resync（失败也退避）直到 leader 回来，再重建 Watch；
