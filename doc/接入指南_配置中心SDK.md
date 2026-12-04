@@ -4,7 +4,7 @@ bifu-confsource 是统一配置平台的 Go 客户端 SDK。服务接入后，�
 
 本文适用于自己读取 yaml 配置并解析成结构体的 Go 服务，Kratos 和非 Kratos 都可以。bifufx-api 仓库里的服务由 bifufx-api 统一接入，不需要看本文。
 
-SDK 版本：`main` 分支 `1a7322c`（PR #1 合入 `fix/watch-cursor-keepalive-metrics`），go.mod 里写作 `v0.0.0-20261203142839-1a7322c87707`。相对 `0f285b7` 多了快照完整性校验、Watch 游标与 resync 修复、gRPC 心跳与进度通知、11 个指标（见第 6.4、8、10 节）；已经按 `0f285b7` 接入的服务升级只需改 go.mod 和 go.sum，代码不用动。`1a7322c` 在多节点 etcd 上会让空闲连接被服务端踢掉（日志 `too_many_pings`，见第 9 节），已在 `fix/keepalive-permit-without-stream` 修复，合入后以新的提交号为准。
+SDK 版本：`main` 分支 `e8f5f6e`（PR #2 合入 `fix/keepalive-permit-without-stream`），go.mod 里写作 `v0.0.0-20261204112341-e8f5f6eca044`。相对 `0f285b7` 多了快照完整性校验、Watch 游标与 resync 修复、gRPC 心跳与进度通知、11 个指标（见第 6.4、8、10 节）；相对 `1a7322c` 修了多节点 etcd 下空闲连接被服务端踢掉（日志 `too_many_pings`，见第 9 节）的问题。已经按 `0f285b7` 或 `1a7322c` 接入的服务升级只需改 go.mod 和 go.sum，代码不用动。
 
 ---
 
@@ -115,7 +115,7 @@ SDK 版本：`main` 分支 `1a7322c`（PR #1 合入 `fix/watch-cursor-keepalive-
 ### 5.1 引依赖
 
 ```bash
-go get github.com/decodeex/bifu-confsource@1a7322c
+go get github.com/decodeex/bifu-confsource@e8f5f6e
 go mod tidy
 ```
 
@@ -518,7 +518,7 @@ SDK 默认用 Kratos 的全局 logger 打到标准输出，日志带 `module=con
 | 日志 `watch interrupted, resync in …` / `watch revision compacted, reloading full config in …` | 监听断开（含所连成员失去 leader）后退避 resync / 游标被压缩后重新全量拉取 | 偶发属于正常；持续出现就查 etcd |
 | 日志 `revision regressed: cluster revision N is below watch cursor M …` | etcd 被不带 `--bump-revision` 的快照恢复过，集群 revision 倒退 | 不要重启 Pod 试图「修好」。按运维手册在平台做「全部对齐」，对齐后视情况滚动重启 |
 | 日志 `etcd content at revision N differs from committed revision M, keeping memory` | resync 时 etcd 上的内容与内存不一致且 revision 不比内存新 | 通常与上一条同时出现，同样走「全部对齐」 |
-| 日志 `Client received GoAway with error code ENHANCE_YOUR_CALM and debug data equal to ASCII "too_many_pings"`（来自 gRPC，不带 `module=confsource`） | `1a7322c` 版本在多节点 etcd 上必现：空闲连接的心跳被服务端踢掉，启动约 2 分钟后首次出现，之后间隔翻倍。不影响配置读取与热更新，但每踢一次 gRPC 会把心跳间隔翻倍，跑几小时后静默断连就判不出来了 | 升级到修复版（`fix/keepalive-permit-without-stream` 合入后的提交）；升级前看到不用处理 |
+| 日志 `Client received GoAway with error code ENHANCE_YOUR_CALM and debug data equal to ASCII "too_many_pings"`（来自 gRPC，不带 `module=confsource`） | `1a7322c` 版本在多节点 etcd 上必现：空闲连接的心跳被服务端踢掉，启动约 2 分钟后首次出现，之后间隔翻倍。不影响配置读取与热更新，但每踢一次 gRPC 会把心跳间隔翻倍，跑几小时后静默断连就判不出来了 | 升级到 `e8f5f6e` 或之后的版本；升级前看到不用处理 |
 | 日志 `config key deleted in etcd, ignoring` | 有人直接删了 etcd 里的配置 key | 平台对账会在 1 分钟内用库里的版本重写并告警，服务不用动 |
 
 ---
